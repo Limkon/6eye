@@ -2,95 +2,6 @@ import crypto from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { CONSTANTS } from '../constants.js';
 
-const HEX_REGEX = /^[0-9a-fA-F]+$/;
-
-function buildAadBuffer(aadObj) {
-    if (!aadObj) return null;
-    return Buffer.from(
-        JSON.stringify({
-            r: String(aadObj.roomId ?? ''),
-            u: String(aadObj.username ?? ''),
-            t: Number(aadObj.timestamp ?? 0)
-        }),
-        'utf8'
-    );
-}
-
-export function encryptMessage(text, key, aadObj = null) {
-    if (!key || typeof text !== 'string') return null;
-    try {
-        // GCM 模式标准推荐 12 字节 IV
-        const iv = crypto.randomBytes(CONSTANTS.GCM_IV_LENGTH);
-        const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-
-        const aadBuf = buildAadBuffer(aadObj);
-        if (aadBuf) {
-            cipher.setAAD(aadBuf);
-        }
-
-        let encrypted = cipher.update(text, 'utf8', 'hex');
-        encrypted += cipher.final('hex');
-
-        // 获取 GCM 认证标签 (固定 16 字节，即 32 个 hex 字符)
-        const authTag = cipher.getAuthTag().toString('hex');
-
-        return {
-            iv: iv.toString('hex'),
-            encrypted: encrypted + authTag
-        };
-    } catch (e) {
-        console.error('Encryption error:', e);
-        return null;
-    }
-}
-
-function decryptRaw(encryptedHex, ivHex, key, aadBuf = null) {
-    const iv = Buffer.from(ivHex, 'hex');
-    const tag = Buffer.from(encryptedHex.slice(-CONSTANTS.GCM_TAG_HEX_LENGTH), 'hex');
-    const contentHex = encryptedHex.slice(0, -CONSTANTS.GCM_TAG_HEX_LENGTH);
-    const content = Buffer.from(contentHex, 'hex');
-
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    if (aadBuf) {
-        decipher.setAAD(aadBuf);
-    }
-    decipher.setAuthTag(tag);
-
-    let decrypted = decipher.update(content, undefined, 'utf8');
-    decrypted += decipher.final('utf8');
-    return decrypted;
-}
-
-export function decryptMessage(encryptedHex, ivHex, key, aadObj = null) {
-    if (
-        !key ||
-        typeof encryptedHex !== 'string' ||
-        typeof ivHex !== 'string' ||
-        encryptedHex.length < CONSTANTS.GCM_TAG_HEX_LENGTH ||
-        encryptedHex.length % 2 !== 0 ||
-        ivHex.length !== CONSTANTS.GCM_IV_LENGTH * 2 ||
-        !HEX_REGEX.test(encryptedHex) ||
-        !HEX_REGEX.test(ivHex)
-    ) {
-        return null;
-    }
-
-    const aadBuf = buildAadBuffer(aadObj);
-    if (aadBuf) {
-        try {
-            return decryptRaw(encryptedHex, ivHex, key, aadBuf);
-        } catch (_) {
-            // 向后兼容升级前未绑定 AAD 的旧历史消息（30 分钟内过渡）
-        }
-    }
-
-    try {
-        return decryptRaw(encryptedHex, ivHex, key, null);
-    } catch (_) {
-        return null;
-    }
-}
-
 function deriveHmacKey(masterKey, purpose) {
     return crypto.createHmac('sha256', masterKey).update(`6eye:${purpose}`, 'utf8').digest();
 }
@@ -115,37 +26,126 @@ export function timingSafeEqualHex(hexA, hexB) {
     }
 }
 
-export function createSessionToken(roomId, username, masterKey) {
-    const exp = Date.now() + CONSTANTS.SESSION_TTL_MS;
-    const nonce = crypto.randomBytes(8).toString('hex');
-    const payloadStr = Buffer.from(JSON.stringify({ r: roomId, u: username, exp, n: nonce }), 'utf8').toString('base64url');
-    const sigKey = deriveHmacKey(masterKey, 'user-session');
+/**
+ * 常量时间校验任意长度邀请码（对两边做 HMAC-SHA256 后定长比对，防止长度与计时侧信道泄露）
+ */
+export function verifyInviteCode(inputCode, allowedCodes, masterKey) {
+    if (typeof inputCode !== 'string' || !inputCode.trim() || !Array.isArray(allowedCodes) || allowedCodes.length === 0) {
+        return false;
+    }
+    const hmacKey = deriveHmacKey(masterKey, 'invite-code');
+    const inputDigest = crypto.createHmac('sha256', hmacKey).update(inputCode.trim(), 'utf8').digest();
+
+    let matched = false;
+    for (const valid of allowedCodes) {
+        const validDigest = crypto.createHmac('sha256', hmacKey).update(valid, 'utf8').digest();
+        if (crypto.timingSafeEqual(inputDigest, validDigest)) {
+            matched = true;
+        }
+    }
+    return matched;
+}
+
+/**
+ * 密码安全哈希（PBKDF2-HMAC-SHA256，兼容 Cloudflare Workers 与所有 Node.js 版本）
+ */
+export function hashPassword(password, saltHex = null) {
+    const salt = saltHex ? Buffer.from(saltHex, 'hex') : crypto.randomBytes(16);
+    const derived = crypto.pbkdf2Sync(password, salt, CONSTANTS.PBKDF2_ITERATIONS, 32, 'sha256');
+    return {
+        saltHex: salt.toString('hex'),
+        hashHex: derived.toString('hex')
+    };
+}
+
+export function verifyPassword(password, saltHex, expectedHashHex) {
+    if (typeof password !== 'string' || !saltHex || !expectedHashHex) return false;
+    try {
+        const { hashHex } = hashPassword(password, saltHex);
+        return timingSafeEqualHex(hashHex, expectedHashHex);
+    } catch (_) {
+        return false;
+    }
+}
+
+function signTokenPayload(payloadObj, purpose, masterKey) {
+    const payloadStr = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+    const sigKey = deriveHmacKey(masterKey, purpose);
     const sig = crypto.createHmac('sha256', sigKey).update(payloadStr, 'utf8').digest('base64url');
     return `${payloadStr}.${sig}`;
 }
 
-export function verifySessionToken(token, expectedRoomId, expectedUsername, masterKey) {
-    if (typeof token !== 'string' || !token.includes('.')) return false;
+function verifyTokenPayload(token, purpose, masterKey) {
+    if (typeof token !== 'string' || !token.includes('.')) return null;
     const parts = token.split('.');
-    if (parts.length !== 2) return false;
+    if (parts.length !== 2) return null;
     const [payloadStr, sig] = parts;
-    if (!payloadStr || !sig) return false;
+    if (!payloadStr || !sig) return null;
 
     try {
-        const sigKey = deriveHmacKey(masterKey, 'user-session');
+        const sigKey = deriveHmacKey(masterKey, purpose);
         const expectedSig = crypto.createHmac('sha256', sigKey).update(payloadStr, 'utf8').digest();
         const actualSig = Buffer.from(sig, 'base64url');
         if (expectedSig.length !== actualSig.length || !crypto.timingSafeEqual(expectedSig, actualSig)) {
-            return false;
+            return null;
         }
         const payload = JSON.parse(Buffer.from(payloadStr, 'base64url').toString('utf8'));
-        if (!payload || typeof payload !== 'object') return false;
-        if (payload.r !== expectedRoomId || payload.u !== expectedUsername) return false;
-        if (typeof payload.exp !== 'number' || Date.now() > payload.exp) return false;
-        return true;
+        if (!payload || typeof payload !== 'object') return null;
+        if (typeof payload.exp !== 'number' || Date.now() > payload.exp) return null;
+        return payload;
     } catch (_) {
-        return false;
+        return null;
     }
+}
+
+/**
+ * 正式注册账号登录令牌（30 天有效）
+ */
+export function createAccountToken(username, masterKey) {
+    return signTokenPayload(
+        {
+            u: username,
+            v: true,
+            exp: Date.now() + CONSTANTS.ACCOUNT_TOKEN_TTL_MS,
+            n: crypto.randomBytes(8).toString('hex')
+        },
+        'account-auth',
+        masterKey
+    );
+}
+
+export function verifyAccountToken(token, masterKey) {
+    const payload = verifyTokenPayload(token, 'account-auth', masterKey);
+    if (!payload || typeof payload.u !== 'string' || payload.v !== true) return null;
+    return { username: payload.u, verified: true };
+}
+
+/**
+ * 房间级会话令牌（同时记录是否为已认证注册账号 v: boolean）
+ */
+export function createSessionToken(roomId, username, verified, masterKey) {
+    return signTokenPayload(
+        {
+            r: roomId,
+            u: username,
+            v: Boolean(verified),
+            exp: Date.now() + CONSTANTS.SESSION_TTL_MS,
+            n: crypto.randomBytes(8).toString('hex')
+        },
+        'user-session',
+        masterKey
+    );
+}
+
+export function verifySessionToken(token, expectedRoomId, expectedUsername, masterKey) {
+    const payload = verifyTokenPayload(token, 'user-session', masterKey);
+    if (!payload) return null;
+    if (payload.r !== expectedRoomId || payload.u !== expectedUsername) return null;
+    return {
+        roomId: payload.r,
+        username: payload.u,
+        verified: Boolean(payload.v)
+    };
 }
 
 export function jsonResponse(data, status = 200) {
