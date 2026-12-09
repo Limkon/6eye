@@ -1,25 +1,34 @@
 import { Buffer } from 'node:buffer';
 
+function parseInviteCodes(raw) {
+    if (typeof raw !== 'string') return [];
+    return raw
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+}
+
 export async function initializeContext(request, env) {
-    if (!env || !env.DB) {
-        console.error('[FATAL ERROR] D1 数据库绑定 DB 缺失。请检查 wrangler.toml 或 Cloudflare 控制台的 D1 绑定配置。');
-        throw new Error('Server Configuration Error: Database Not Bound');
-    }
+    const rawInvite = env ? (env.INVITE_CODE ?? '') : '';
+    const inviteCodes = parseInviteCodes(rawInvite);
 
     const ctx = {
-        db: env.DB,
+        db: (env && env.DB) ? env.DB : null,
+        roomHub: (env && env.ROOM_HUB) ? env.ROOM_HUB : null,
         encryptionKey: null,
+        inviteCodes,
+        registrationEnabled: inviteCodes.length > 0,
         startTime: Date.now()
     };
 
-    const keyHex = env.CHAT_ENCRYPTION_KEY;
+    const keyHex = env ? env.CHAT_ENCRYPTION_KEY : null;
 
     // 实施强校验：必须是恰好 64 位的合法十六进制字符串 (对应 32 字节 / 256 bit)
     const hexRegex = /^[0-9a-fA-F]{64}$/;
 
     if (!keyHex || typeof keyHex !== 'string' || !hexRegex.test(keyHex)) {
         console.error('[FATAL ERROR] 环境变量 CHAT_ENCRYPTION_KEY 缺失或格式错误。');
-        console.error('请确保已通过 wrangler secret put CHAT_ENCRYPTION_KEY 注入了 64 位 Hex 字符串的密钥。');
+        console.error('请确保已配置 64 位 Hex 字符串的密钥。');
         throw new Error('Server Configuration Error: Invalid Encryption Key');
     }
 

@@ -1,8 +1,13 @@
 {
   "name": "6eye-worker-refactored",
-  "version": "2.1.0",
-  "main": "dist/_worker.js",
+  "version": "2.2.0",
+  "type": "module",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "scripts": {
+    "start": "node server.js",
     "build": "node build.js",
     "dev": "node build.js --watch",
     "deploy": "npm run build && wrangler deploy"

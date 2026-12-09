@@ -1,21 +1,9 @@
-import allMinCss from '../vendor/fontawesome/css/all.min.css';
-import faSolidWoff2 from '../vendor/fontawesome/webfonts/fa-solid-900.woff2';
-import faRegularWoff2 from '../vendor/fontawesome/webfonts/fa-regular-400.woff2';
-import faBrandsWoff2 from '../vendor/fontawesome/webfonts/fa-brands-400.woff2';
-import faV4CompatWoff2 from '../vendor/fontawesome/webfonts/fa-v4compatibility.woff2';
-import markedMinJs from '../vendor/marked/marked.min.js';
-
-const VENDOR_ASSETS = new Map([
-    ['/src/vendor/fontawesome/css/all.min.css', { body: allMinCss, contentType: 'text/css; charset=utf-8' }],
-    ['/src/vendor/fontawesome/webfonts/fa-solid-900.woff2', { body: faSolidWoff2, contentType: 'font/woff2' }],
-    ['/src/vendor/fontawesome/webfonts/fa-regular-400.woff2', { body: faRegularWoff2, contentType: 'font/woff2' }],
-    ['/src/vendor/fontawesome/webfonts/fa-brands-400.woff2', { body: faBrandsWoff2, contentType: 'font/woff2' }],
-    ['/src/vendor/fontawesome/webfonts/fa-v4compatibility.woff2', { body: faV4CompatWoff2, contentType: 'font/woff2' }],
-    ['/src/vendor/marked/marked.min.js', { body: markedMinJs, contentType: 'application/javascript; charset=utf-8' }]
-]);
+// 在 esbuild 构建（Cloudflare Worker 单文件打包）时，此模块会被 build.js 的插件自动替换为内联静态资源字典；
+// 在普通 Node.js 直接运行源码时，此模块为空 Map，由 server.js 注入基于本地磁盘的 env.ASSETS 提供服务。
+import bundledVendorAssets from './vendor-bundle.js';
 
 export function handleAssetRequest(path, request, env) {
-    const asset = VENDOR_ASSETS.get(path);
+    const asset = bundledVendorAssets.get(path);
     if (asset) {
         return new Response(asset.body, {
             status: 200,
