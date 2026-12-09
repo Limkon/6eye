@@ -1,117 +1,85 @@
-# 留言室应用
+# 6eye (MO留書) — 加密轻量留言聊天室
 
-传信室 是一个简洁、现代的实时聊天应用，旨在为用户提供流畅的沟通体验。无论是朋友间的轻松对话还是团队协作，传信室都能通过直观的界面和强大的功能满足你的需求。项目采用 HTML、CSS 和 JavaScript 构建，支持深色模式、移动端适配以及房间管理功能。
-特性
-实时聊天：支持即时消息发送，左右气泡区分用户，沟通更清晰。
+基于 **Cloudflare Workers + Cloudflare D1** 构建的轻量级实时留言聊天应用，支持可选的客户端端到端加密（E2EE）与服务端静态加密（AES-256-GCM + AAD），打包为单文件 `_worker.js`（内置静态图标与 Markdown 渲染资源），开箱即用。
 
-用户列表：实时显示在线用户，轻松掌握房间动态。
+## 特性
 
-深色模式：切换明暗主题，保护眼睛，适应不同环境。
+- **双层加密保护**：
+  - **客户端端到端加密 (E2EE)**：房间可选设置密码，浏览器通过 `Web Crypto API`（PBKDF2-SHA256 域分离派生 + AES-256-GCM）在本地加解密消息，密码与加密密钥永不上传服务器。
+  - **服务端存储加密**：所有落库消息统一经 `AES-256-GCM` 认证加密并绑定房间/发送者/时间戳关联数据（AAD）。
+- **会话与房间访问控制**：
+  - 加密房间使用独立域分离派生的访问凭证校验权限，防止未授权读取或恶意销毁。
+  - 加入房间后签发 HMAC 会话令牌，防止冒充在线用户发言或未授权销毁房间。
+- **自动阅后清理**：支持 30 分钟无活动倒计时提示与 Cloudflare Cron Triggers 定时清理过期消息、离线用户及闲置房间元数据。
+- **安全 Markdown 消息**：支持 Markdown 语法渲染、回车快捷发送（`Enter` 发送，`Shift + Enter` 换行），内置严格 HTML 转义与链接协议白名单防护 XSS。
+- **单文件零外部依赖部署**：`esbuild` 构建时自动将 FontAwesome 图标样式/字体与 Marked 脚本内联进 `dist/_worker.js`，无需额外配置静态资源桶或 CDN。
 
-移动端适配：响应式设计，确保手机和平板上的流畅体验。
-
-房间管理：创建、加入或销毁聊天房间，灵活控制会话。
-
-轻量高效：简洁的代码结构，易于部署和扩展。
-
-
-- 支持[alwaysdata](https://www.alwaysdata.com/en/)空间一键安装，SSH登陆后执行以下命令，安装完成后在alwaysdata空间设置中找到Command*添加node server.js
-     ```bash
-     bash <(curl -fsSL https://raw.githubusercontent.com/Limkon/liuyanshi/master/setup.sh)
-     ```
 ## 项目结构
 
+```text
 /
-├── build.js                # (新增) 构建脚本，来自 five-worker　　　
-├── package.json            # (修改) 依赖配置　　　
-├── wrangler.toml           # (修改) Cloudflare 配置文件　　　
-├── src/　　　
-│   ├── index.js            # (入口) 路由分发
-│   ├── config.js           # (配置) 环境变量与上下文管理　　　
-│   ├── constants.js        # (常量)　　　　
-│   ├── utils/　　　
-│   │   └── helpers.js      # (工具) 加密、响应辅助　　　
-│   ├── handlers/　　　
-│   │   └── api.js          # (核心) 聊天室 API 逻辑 (D1 交互)　　　
-│   └── pages/
-│       └── home.js         # (前端) 内联的 HTML/CSS/JS 生成器　　　
+├── build.js                # esbuild 打包脚本（含静态资源内联加载器）
+├── package.json            # 项目配置与构建脚本
+├── wrangler.toml           # Cloudflare Workers 配置文件
+└── src/
+    ├── index.js            # Worker 入口（路由分发、滑动窗口限流、CSP 安全头、Cron 清理）
+    ├── config.js           # 环境变量与密钥强校验初始化
+    ├── constants.js        # 全局常量配置
+    ├── handlers/
+    │   ├── api.js          # 聊天室核心 API 与 D1 数据库交互
+    │   └── assets.js       # 内联静态资源（FontAwesome / Marked）响应处理
+    ├── pages/
+    │   └── home.js         # 前端页面生成器（HTML / CSS / E2EE & UI 逻辑）
+    ├── utils/
+    │   └── helpers.js      # AES-256-GCM 加解密、HMAC 会话令牌与响应辅助函数
+    └── vendor/             # 本地前端依赖资源（构建时打包进 Worker）
+```
 
-- `index.html`: 客户端代码，提供聊天室界面和 WebSocket 交互。
-- `server.js`: 服务器代码，处理 WebSocket 连接、消息广播和用户管理。
-- `package.json`: 定义项目元数据和依赖。
+## 部署指南
 
-## 环境要求
+### 1. 安装依赖与构建
 
-- **操作系统**: Windows、Linux 或 macOS
-- **Node.js**: 版本 14.x 或更高（推荐 LTS 版本）
-- **浏览器**: 支持 WebSocket 的现代浏览器（Chrome、Firefox、Edge 等）
-- **网络**: 本地测试需开放指定端口（默认 8100）；云部署需配置防火墙和域名
-- **依赖**: `express` 和 `ws`（WebSocket 库）
+要求 Node.js 18+ 环境：
 
-## 本地部署
+```bash
+npm install
+npm run build
+```
 
-### 1. 准备项目
+构建产物将输出至 `dist/_worker.js`。
 
-1. **创建项目目录**:
-   - 创建目录（例如 `chatroom`），将以下文件放入：
-     - `public/index.html`（客户端代码）
-     - `server.js`（服务器代码）
+### 2. 配置 Cloudflare D1 与密钥
 
-2. **初始化 `package.json`**:
-   - 在项目根目录运行：
-     ```bash
-     npm init -y
-     ```
-   - 编辑 `package.json`，添加以下内容：
-     ```json
-     {
-       "name": "chatroom",
-       "version": "1.0.0",
-       "scripts": {
-         "start": "node server.js"
-       },
-       "dependencies": {
-         "express": "^4.17.1",
-         "ws": "^8.8.0"
-       }
-     }
-     ```
+1. 创建 D1 数据库：
+   ```bash
+   npx wrangler d1 create 6eye-db
+   ```
+2. 编辑 `wrangler.toml`，取消注释 `[[d1_databases]]` 并填入返回的 `database_id`：
+   ```toml
+   [[d1_databases]]
+   binding = "DB"
+   database_name = "6eye-db"
+   database_id = "你的-D1-Database-ID"
+   ```
+3. 生成并注入 64 位十六进制（32 字节）服务端加密密钥 `CHAT_ENCRYPTION_KEY`：
+   ```bash
+   # 生成随机 64 位 Hex 密钥示例：node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+   npx wrangler secret put CHAT_ENCRYPTION_KEY
+   ```
 
-### 2. 安装依赖
+### 3. 本地开发与发布
 
-- 运行：
+- **本地预览**：
+  在根目录创建 `.dev.vars` 文件写入测试密钥：
+  ```ini
+  CHAT_ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  ```
+  运行构建与本地 Worker：
   ```bash
-  npm install
-
-这将安装 express 和 ws，并创建 node_modules/ 目录。
-
-3. 启动服务器
-运行：
-bash
-
-npm start
-
-服务器将在端口 8100 运行，控制台输出：
-
-服务器运行在端口 8100
-
-4. 测试应用
-打开浏览器，访问 http://localhost:8100。
-
-输入用户名，点击“加入”，发送消息（支持回车键）。
-
-打开多个浏览器窗口，测试多用户聊天和断开连接（关闭窗口）时聊天内容清除。
-
-检查服务器控制台日志，确认 WebSocket 连接、消息发送和断开行为。
-
-5. 调试
-无法访问:
-确保端口 8100 未被占用（netstat -an）。
-
-检查防火墙是否允许 8100 端口。
-
-WebSocket 连接失败:
-确认 server.js 运行正常。
-
-检查浏览器开发者工具（F12）的控制台和网络标签。
-
+  npm run build
+  npx wrangler dev --local
+  ```
+- **部署上线**：
+  ```bash
+  npm run deploy
+  ```
