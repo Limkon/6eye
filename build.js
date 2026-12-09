@@ -60,14 +60,8 @@ const buildOptions = {
     '.css': 'text',
     '.woff2': 'binary'
   },
-  external: [
-    'cloudflare:sockets',
-    'node:buffer',
-    'node:crypto',
-    'node:process',
-    'node:stream',
-    'node:util'
-  ],
+  // 纯 Web 标准构建（零 node:* 内置模块引用，Cloudflare Pages/Workers 无需配置 nodejs_compat 即可零配置运行）
+  external: ['cloudflare:sockets'],
   logLevel: 'info'
 };
 

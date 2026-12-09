@@ -93,39 +93,31 @@ node server.js
 
 ---
 
-## 部署方式二：Cloudflare Workers 部署（零聊天存储消耗）
+## 部署方式二：Cloudflare 零配置部署（支持 Pages 拖拽上传 & Workers 全自动绑定）
 
-Cloudflare 模式下，聊天室实时通信由 **Durable Objects (`ChatRoomDO`)** 纯内存承载（支持免费计划 `new_sqlite_classes`，0 磁盘读写），**D1 数据库仅用于保存极轻量的注册账号表**。
+代码已全面迁移至 **100% 纯 Web 标准 API**：
+- **无需设置 `nodejs_compat` 兼容性标志**；
+- **无需手动配置 `CHAT_ENCRYPTION_KEY` 密钥环境变量**（绑定 D1 时自动生成并全局持久化至 `_sys_config` 表；未绑 D1 时自动生成内存密钥直接运行）；
+- **聊天记录 0 数据库消耗**（全程内存流转，房间无人即焚）。
 
-### 1. 安装开发构建依赖并打包
+### 方式 A：一行命令全自动创建/绑定 D1 并部署（最推荐）
+
+只需执行一条命令，脚本（`scripts/cf-deploy.js`）会自动完成打包、自动检查/创建 `6eye-accounts-db` D1 数据库、自动写回 `wrangler.toml` 绑定并发布上线：
 
 ```bash
 npm install
-npm run build
-```
 
-### 2. 配置账号数据库 D1（可选但推荐）与密钥
-
-1. 创建用于存储注册账号的 D1 数据库：
-   ```bash
-   npx wrangler d1 create 6eye-accounts-db
-   ```
-2. 编辑 `wrangler.toml`，取消注释 `[[d1_databases]]` 并填入返回的 `database_id`：
-   ```toml
-   [[d1_databases]]
-   binding = "DB"
-   database_name = "6eye-accounts-db"
-   database_id = "你的-D1-Database-ID"
-   ```
-3. 注入 64 位十六进制服务端主密钥 `CHAT_ENCRYPTION_KEY` 与可选的注册邀请码 `INVITE_CODE`：
-   ```bash
-   npx wrangler secret put CHAT_ENCRYPTION_KEY
-   # 可选：设置账号注册邀请码（未设置则禁止注册新账号；多个邀请码可用英文逗号分隔）
-   npx wrangler secret put INVITE_CODE
-   ```
-
-### 3. 发布上线
-
-```bash
+# 自动创建/绑定 D1 + Durable Objects 并部署到 Cloudflare Workers（推荐）
 npm run deploy
+
+# 或自动创建/绑定 D1 并部署到 Cloudflare Pages
+npm run deploy:pages
 ```
+
+> **可选**：若需开启邀请码注册，可在后台添加环境变量 `INVITE_CODE`（或执行 `npx wrangler secret put INVITE_CODE`）；不设置则默认关闭注册，直接以临时称呼聊天。
+
+### 方式 B：手动拖拽上传到 Cloudflare Pages
+
+1. 运行 `npm install && npm run build`（或在 GitHub Actions 运行 `Build & Auto Deploy Cloudflare` 下载 `6eye-pages-dist` 产物）。
+2. 在 Cloudflare 控制台进入 **Workers & Pages -> 创建 -> Pages -> 直接上传 (Upload assets)**，直接上传 **`dist` 文件夹**即可立即访问使用（**零必填环境变量、零兼容性标志**）！
+3. *(可选)* 若需开启邀请码注册并持久化保存账号：在 Pages 项目的 **设置 -> 绑定** 中绑定一个 D1 数据库（变量名填 `DB`），并在 **环境变量** 中设置 `INVITE_CODE`。

@@ -110,6 +110,7 @@ function createSqliteD1Wrapper(sqlite, driverName) {
 
 function createJsonFileD1Wrapper(filePath) {
     let state = {
+        sysConfig: {},
         accounts: {} // key: username_lower -> { username_lower, username, password_hash, salt, created_at, last_login }
     };
 
@@ -117,8 +118,13 @@ function createJsonFileD1Wrapper(filePath) {
         try {
             const raw = fs.readFileSync(filePath, 'utf8');
             const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object' && parsed.accounts && typeof parsed.accounts === 'object') {
-                state.accounts = parsed.accounts;
+            if (parsed && typeof parsed === 'object') {
+                if (parsed.sysConfig && typeof parsed.sysConfig === 'object') {
+                    state.sysConfig = parsed.sysConfig;
+                }
+                if (parsed.accounts && typeof parsed.accounts === 'object') {
+                    state.accounts = parsed.accounts;
+                }
             }
         } catch (e) {
             console.warn('[DB Warning] 读取持久化 JSON 账号文件失败，将使用空状态启动:', e.message);
@@ -159,6 +165,21 @@ function createJsonFileD1Wrapper(filePath) {
 
         if (upper.startsWith('CREATE TABLE') || upper.startsWith('CREATE INDEX')) {
             return { rows: [], changes: 0 };
+        }
+
+        if (upper.startsWith('INSERT INTO _SYS_CONFIG')) {
+            const [k, v, createdAt] = params;
+            if (!state.sysConfig[k]) {
+                state.sysConfig[k] = { k, v, created_at: createdAt };
+                scheduleSave();
+                return { rows: [], changes: 1 };
+            }
+            return { rows: [], changes: 0 };
+        }
+
+        if (upper.startsWith('SELECT V FROM _SYS_CONFIG WHERE K = ?')) {
+            const rec = state.sysConfig[params[0]];
+            return { rows: rec ? [{ v: rec.v }] : [], changes: 0 };
         }
 
         if (upper.includes('FROM ACCOUNTS WHERE USERNAME_LOWER = ?')) {
