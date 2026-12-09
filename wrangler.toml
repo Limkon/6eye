@@ -1,2 +1,13 @@
-# wrangler.toml
+name = "6eye"
+main = "dist/_worker.js"
+compatibility_date = "2024-11-01"
 compatibility_flags = ["nodejs_compat"]
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+# 部署前请在 Cloudflare 创建 D1 数据库并填入实际的 database_id：
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "6eye-db"
+# database_id = "<YOUR_D1_DATABASE_ID>"

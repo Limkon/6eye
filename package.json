@@ -1,14 +1,11 @@
 {
   "name": "6eye-worker-refactored",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "main": "dist/_worker.js",
   "scripts": {
     "build": "node build.js",
     "dev": "node build.js --watch",
-    "deploy": "wrangler deploy"
-  },
-  "dependencies": {
-    "cookie": "^0.6.0"
+    "deploy": "npm run build && wrangler deploy"
   },
   "devDependencies": {
     "esbuild": "^0.24.0",
