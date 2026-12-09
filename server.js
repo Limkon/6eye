@@ -8,7 +8,7 @@ import worker from './src/index.js';
 import { createNodeD1Database } from './src/node/d1-sqlite.js';
 import { upgradeNodeWebSocket } from './src/node/ws-server.js';
 import { getOrCreateLocalRoom } from './src/room/memory-room.js';
-import { verifySessionToken } from './src/utils/helpers.js';
+import { verifySessionToken, hexToBytes } from './src/utils/helpers.js';
 import { CONSTANTS } from './src/constants.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -176,7 +176,7 @@ export async function startNodeServer(options = {}) {
     const trustProxy = (options.trustProxy ?? process.env.TRUST_PROXY) === 'true' || options.trustProxy === true;
 
     const encryptionKeyHex = options.encryptionKey ?? resolveEncryptionKey(dataDir);
-    const encryptionKeyBuf = Buffer.from(encryptionKeyHex, 'hex');
+    const encryptionKeyBytes = hexToBytes(encryptionKeyHex);
     const inviteCode = options.inviteCode ?? process.env.INVITE_CODE ?? '';
 
     // 数据库仅存储极轻量的注册账号表 (accounts)，聊天消息 100% 在内存中实时中转且无人即焚
@@ -263,7 +263,7 @@ export async function startNodeServer(options = {}) {
     });
 
     // 原生处理 WebSocket 实时房间中转（路径：/api/room/:roomId/ws）
-    server.on('upgrade', (req, socket, head) => {
+    server.on('upgrade', async (req, socket, head) => {
         try {
             const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
             const parts = url.pathname.split('/');
@@ -293,7 +293,7 @@ export async function startNodeServer(options = {}) {
             const username = url.searchParams.get('user') || '';
             const roomAuth = url.searchParams.get('roomAuth') || '';
 
-            const session = verifySessionToken(token, roomId, username, encryptionKeyBuf);
+            const session = await verifySessionToken(token, roomId, username, encryptionKeyBytes);
             if (!session) {
                 socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
                 socket.destroy();
@@ -301,7 +301,7 @@ export async function startNodeServer(options = {}) {
             }
 
             const engine = getOrCreateLocalRoom(roomId);
-            const access = engine.verifyOrBindAccess(roomAuth || null, encryptionKeyBuf, true);
+            const access = await engine.verifyOrBindAccess(roomAuth || null, encryptionKeyBytes, true);
             if (!access.ok) {
                 socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
                 socket.destroy();

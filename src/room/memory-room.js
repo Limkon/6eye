@@ -1,18 +1,22 @@
-import { Buffer } from 'node:buffer';
 import {
+    hexToBytes,
     hashAuthToken,
     timingSafeEqualHex,
     createSessionToken,
     verifySessionToken,
     jsonResponse
 } from '../utils/helpers.js';
+import { resolveRuntimeMasterKey } from '../config.js';
 import { CONSTANTS } from '../constants.js';
+
+const textDecoder = new TextDecoder();
 
 /**
  * 纯内存房间状态机（方案 B：聊天消息与在线状态 100% 驻留内存，绝不落盘；
  * 当房间内最后一名成员离开或超时离线后，立即自动销毁房间并清空全部聊天记录）。
  *
- * 同时被 Cloudflare Durable Object (`ChatRoomDO`) 与 Node.js / 单实例内存管理器复用。
+ * 零 Node.js 内置模块依赖（无需 `nodejs_compat`），同时被 Cloudflare Durable Object (`ChatRoomDO`)、
+ * Cloudflare Pages 零配置模式以及 Node.js 内存管理器复用。
  */
 export class InMemoryRoomEngine {
     constructor(roomId, onEmptyCallback = null) {
@@ -30,9 +34,6 @@ export class InMemoryRoomEngine {
         return this.authHash !== undefined;
     }
 
-    /**
-     * 统计当前活跃成员（合并 WebSocket 连接与未超时的 HTTP 成员）
-     */
     getActiveUsers() {
         const now = Date.now();
         const threshold = now - CONSTANTS.USER_TIMEOUT_MS;
@@ -67,10 +68,6 @@ export class InMemoryRoomEngine {
         return active.some(u => u.username.toLowerCase() === target);
     }
 
-    /**
-     * 核心“无人自动清空”检查：当既无活跃 WebSocket 连接，也无活跃在线用户时，
-     * 立即彻底清空内存中的消息列表与房间密码状态。
-     */
     checkAndPurgeIfEmpty() {
         const activeUsers = this.getActiveUsers();
         if (this.wsClients.size === 0 && activeUsers.length === 0) {
@@ -107,8 +104,7 @@ export class InMemoryRoomEngine {
         }
     }
 
-    verifyOrBindAccess(clientAuthToken, encryptionKey, bindIfNew = false) {
-        // 先清理可能已全部超时的旧会话（若上次所有人已离线，房间应视为空房间重新初始化）
+    async verifyOrBindAccess(clientAuthToken, encryptionKey, bindIfNew = false) {
         if (this.isInitialized() && this.wsClients.size === 0) {
             this.getActiveUsers();
             if (this.httpUsers.size === 0) {
@@ -116,11 +112,11 @@ export class InMemoryRoomEngine {
             }
         }
 
-        const incomingHash = clientAuthToken ? hashAuthToken(clientAuthToken, encryptionKey) : null;
+        const incomingHash = clientAuthToken ? await hashAuthToken(clientAuthToken, encryptionKey) : null;
 
         if (!this.isInitialized()) {
             if (bindIfNew) {
-                this.authHash = incomingHash; // null 表示公开房间，hex 表示密码保护房间
+                this.authHash = incomingHash;
             }
             return { ok: true };
         }
@@ -173,17 +169,12 @@ export class InMemoryRoomEngine {
         return msg;
     }
 
-    /**
-     * 接入一个已通过会话校验的实时客户端（支持标准 WebSocket 或自定义适配器）
-     */
     attachClient(clientAdapter) {
         this.wsClients.add(clientAdapter);
         if (clientAdapter.username) {
-            // 移除同名 HTTP 轮询占位，统一由长连接接管在线状态
             this.httpUsers.delete(clientAdapter.username.toLowerCase());
         }
 
-        // 初次连接下发当前在线期间暂存的内存滑窗消息与在线用户列表
         try {
             clientAdapter.send(
                 JSON.stringify({
@@ -200,7 +191,16 @@ export class InMemoryRoomEngine {
     handleClientFrame(clientAdapter, rawData) {
         let packet;
         try {
-            const str = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
+            let str;
+            if (typeof rawData === 'string') {
+                str = rawData;
+            } else if (rawData instanceof ArrayBuffer) {
+                str = textDecoder.decode(new Uint8Array(rawData));
+            } else if (ArrayBuffer.isView(rawData)) {
+                str = textDecoder.decode(rawData);
+            } else {
+                str = String(rawData);
+            }
             packet = JSON.parse(str);
         } catch (_) {
             return;
@@ -248,26 +248,23 @@ export class InMemoryRoomEngine {
         this.resetMemory();
     }
 
-    /**
-     * 处理针对单个房间的 HTTP 操作（check / join / messages / send / leave / destroy）
-     */
     async handleHttpAction(action, method, request, url, encryptionKey, preVerifiedJoinInfo = null) {
         const clientRoomAuth = (request.headers.get('X-Room-Auth') || url.searchParams.get('roomAuth') || '').trim() || null;
         const sessionToken = (request.headers.get('X-Session-Token') || url.searchParams.get('token') || '').trim() || null;
 
-        // GET /messages （预检房间密码权限 + 拉取内存消息与在线列表）
+        // GET /messages
         if (method === 'GET' && action === 'messages') {
-            const access = this.verifyOrBindAccess(clientRoomAuth, encryptionKey, false);
+            const access = await this.verifyOrBindAccess(clientRoomAuth, encryptionKey, false);
             if (!access.ok) {
                 return jsonResponse({ error: access.error }, access.status);
             }
 
             const currentUser = url.searchParams.get('user');
             if (currentUser && sessionToken) {
-                const session = verifySessionToken(sessionToken, this.roomId, currentUser, encryptionKey);
+                const session = await verifySessionToken(sessionToken, this.roomId, currentUser, encryptionKey);
                 if (session) {
                     if (!this.isInitialized()) {
-                        this.authHash = clientRoomAuth ? hashAuthToken(clientRoomAuth, encryptionKey) : null;
+                        this.authHash = clientRoomAuth ? await hashAuthToken(clientRoomAuth, encryptionKey) : null;
                     }
                     this.httpUsers.set(session.username.toLowerCase(), {
                         username: session.username,
@@ -284,20 +281,19 @@ export class InMemoryRoomEngine {
             });
         }
 
-        // POST /join （已在 API 层完成账号与昵称合法性核验）
+        // POST /join
         if (method === 'POST' && action === 'join') {
             const { username, verified, roomAuth } = preVerifiedJoinInfo;
             const effectiveRoomAuth = roomAuth || clientRoomAuth;
 
-            const access = this.verifyOrBindAccess(effectiveRoomAuth, encryptionKey, true);
+            const access = await this.verifyOrBindAccess(effectiveRoomAuth, encryptionKey, true);
             if (!access.ok) {
                 return jsonResponse({ error: access.error }, access.status);
             }
 
-            // 防冒充：若同名昵称当前在线，除非持有同一会话 Token 或是已通过密码认证的注册账号本人，否则拒绝抢占
             if (this.isUsernameOnline(username) && !verified) {
                 const existingSession = sessionToken
-                    ? verifySessionToken(sessionToken, this.roomId, username, encryptionKey)
+                    ? await verifySessionToken(sessionToken, this.roomId, username, encryptionKey)
                     : null;
                 if (!existingSession) {
                     return jsonResponse({ error: '该临时昵称当前正在房间内使用，请更换称呼' }, 409);
@@ -312,7 +308,7 @@ export class InMemoryRoomEngine {
             this.scheduleHttpIdlePurge();
             this.broadcastUsers();
 
-            const issuedToken = createSessionToken(this.roomId, username, verified, encryptionKey);
+            const issuedToken = await createSessionToken(this.roomId, username, verified, encryptionKey);
             return jsonResponse({
                 success: true,
                 username,
@@ -321,7 +317,7 @@ export class InMemoryRoomEngine {
             });
         }
 
-        // POST /send （HTTP 降级发送消息，同样纯内存广播与滑窗暂存）
+        // POST /send
         if (method === 'POST' && action === 'send') {
             let body = null;
             try {
@@ -337,12 +333,12 @@ export class InMemoryRoomEngine {
                 return jsonResponse({ error: 'Invalid or oversized data' }, 400);
             }
 
-            const session = sessionToken ? verifySessionToken(sessionToken, this.roomId, username, encryptionKey) : null;
+            const session = sessionToken ? await verifySessionToken(sessionToken, this.roomId, username, encryptionKey) : null;
             if (!session) {
                 return jsonResponse({ error: '会话无效或已过期，请重新加入聊天' }, 401);
             }
 
-            const access = this.verifyOrBindAccess(clientRoomAuth, encryptionKey, true);
+            const access = await this.verifyOrBindAccess(clientRoomAuth, encryptionKey, true);
             if (!access.ok) {
                 return jsonResponse({ error: access.error }, access.status);
             }
@@ -358,14 +354,14 @@ export class InMemoryRoomEngine {
             return jsonResponse({ success: true });
         }
 
-        // POST /leave （主动离开房间，若为最后一人则立即清空内存记录）
+        // POST /leave
         if (method === 'POST' && action === 'leave') {
             let body = {};
             try {
                 body = await request.json();
             } catch (_) {}
             const username = typeof body.username === 'string' ? body.username.trim() : '';
-            if (username && sessionToken && verifySessionToken(sessionToken, this.roomId, username, encryptionKey)) {
+            if (username && sessionToken && (await verifySessionToken(sessionToken, this.roomId, username, encryptionKey))) {
                 this.httpUsers.delete(username.toLowerCase());
                 const purged = this.checkAndPurgeIfEmpty();
                 if (!purged) {
@@ -375,17 +371,17 @@ export class InMemoryRoomEngine {
             return jsonResponse({ success: true });
         }
 
-        // POST /destroy （手动立即销毁房间）
+        // POST /destroy
         if (method === 'POST' && action === 'destroy') {
             let body = {};
             try {
                 body = await request.json();
             } catch (_) {}
             const username = typeof body.username === 'string' ? body.username.trim() : '';
-            if (!username || !sessionToken || !verifySessionToken(sessionToken, this.roomId, username, encryptionKey)) {
+            if (!username || !sessionToken || !(await verifySessionToken(sessionToken, this.roomId, username, encryptionKey))) {
                 return jsonResponse({ error: '需要先加入房间才能执行销毁操作' }, 401);
             }
-            const access = this.verifyOrBindAccess(clientRoomAuth, encryptionKey, false);
+            const access = await this.verifyOrBindAccess(clientRoomAuth, encryptionKey, false);
             if (!access.ok) {
                 return jsonResponse({ error: access.error }, access.status);
             }
@@ -397,9 +393,6 @@ export class InMemoryRoomEngine {
     }
 }
 
-/**
- * 进程级房间注册表（用于 Node.js 服务器以及未配置 Durable Objects 时的单实例 Worker）
- */
 const localRooms = new Map();
 
 export function getOrCreateLocalRoom(roomId) {
@@ -417,10 +410,6 @@ export function getLocalRoomCount() {
     return localRooms.size;
 }
 
-/**
- * Cloudflare Durable Object 类：每个 roomId 对应全球唯一内存实例，
- * 零 storage 写入（0 磁盘消耗），所有连接断开后内存自动清空回收。
- */
 export class ChatRoomDO {
     constructor(state, env) {
         this.state = state;
@@ -435,13 +424,14 @@ export class ChatRoomDO {
         return this.engine;
     }
 
-    getEncryptionKeyBuffer() {
-        const keyHex = this.env.CHAT_ENCRYPTION_KEY;
-        const bytes = new Uint8Array(32);
-        for (let i = 0; i < 32; i++) {
-            bytes[i] = parseInt(keyHex.slice(i * 2, i * 2 + 2), 16);
+    async getEncryptionKeyBytes(request) {
+        const internalKeyHex = request.headers.get('X-Internal-Master-Key');
+        if (internalKeyHex && internalKeyHex.length === 64) {
+            const parsed = hexToBytes(internalKeyHex);
+            if (parsed) return parsed;
         }
-        return Buffer.from(bytes);
+        const { keyBytes } = await resolveRuntimeMasterKey(this.env);
+        return keyBytes;
     }
 
     async fetch(request) {
@@ -449,19 +439,18 @@ export class ChatRoomDO {
         const roomId = decodeURIComponent(request.headers.get('X-Internal-Room-Id') || url.pathname.split('/')[3] || 'default');
         const action = request.headers.get('X-Internal-Action') || url.pathname.split('/')[4] || '';
         const engine = this.ensureEngine(roomId);
-        const encryptionKey = this.getEncryptionKeyBuffer();
+        const encryptionKey = await this.getEncryptionKeyBytes(request);
 
-        // Cloudflare WebSocket Upgrade 处理
         if (action === 'ws' && request.headers.get('Upgrade')?.toLowerCase() === 'websocket') {
             const roomAuth = url.searchParams.get('roomAuth') || '';
             const token = url.searchParams.get('token') || '';
             const username = url.searchParams.get('user') || '';
 
-            const session = verifySessionToken(token, roomId, username, encryptionKey);
+            const session = await verifySessionToken(token, roomId, username, encryptionKey);
             if (!session) {
                 return new Response('Unauthorized session', { status: 401 });
             }
-            const access = engine.verifyOrBindAccess(roomAuth || null, encryptionKey, true);
+            const access = await engine.verifyOrBindAccess(roomAuth || null, encryptionKey, true);
             if (!access.ok) {
                 return new Response(access.error, { status: access.status });
             }

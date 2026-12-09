@@ -14,7 +14,7 @@ async function parseJsonBody(request) {
 
 export async function handleApiRequest(request, context, url, ctx) {
     const pathParts = url.pathname.split('/');
-    const { db, roomHub, encryptionKey } = context;
+    const { db, roomHub, encryptionKey, encryptionKeyHex } = context;
 
     // 1. 账号注册与登录路由：/api/auth/*
     if (pathParts[2] === 'auth') {
@@ -52,9 +52,7 @@ export async function handleApiRequest(request, context, url, ctx) {
         return jsonResponse({ error: 'Invalid or missing Room ID' }, 400);
     }
 
-    // 在进入房间（join）前，先在 API 层校验：
-    // - 如果该昵称已被正式注册，必须提供匹配的已登录账号令牌 X-Account-Token，防止游客冒用注册账号昵称；
-    // - 如果未登录或昵称未注册，则允许作为“临时账号（游客）”直接进入！
+    // 在进入房间（join）前，先在 API 层校验账号归属或允许临时访客身份
     let preVerifiedJoinInfo = null;
     if (request.method === 'POST' && action === 'join') {
         const body = await parseJsonBody(request);
@@ -72,9 +70,8 @@ export async function handleApiRequest(request, context, url, ctx) {
         }
 
         const accountToken = (request.headers.get('X-Account-Token') || '').trim();
-        const verifiedAccount = accountToken ? verifyAccountToken(accountToken, encryptionKey) : null;
+        const verifiedAccount = accountToken ? await verifyAccountToken(accountToken, encryptionKey) : null;
 
-        // 检查目标昵称是否为已注册专属账号
         const registeredRecord = await getRegisteredAccount(db, rawUsername);
 
         let finalUsername = rawUsername;
@@ -87,7 +84,7 @@ export async function handleApiRequest(request, context, url, ctx) {
                     403
                 );
             }
-            finalUsername = registeredRecord.username; // 使用注册时的标准大小写展示
+            finalUsername = registeredRecord.username;
             isVerifiedUser = true;
         } else if (verifiedAccount && verifiedAccount.username.toLowerCase() === rawUsername.toLowerCase()) {
             finalUsername = verifiedAccount.username;
@@ -106,7 +103,7 @@ export async function handleApiRequest(request, context, url, ctx) {
         };
     }
 
-    // 若运行在绑定了 Durable Object (ROOM_HUB) 的 Cloudflare Workers 上，转发给对应房间的唯一内存 DO 实例
+    // 若运行在绑定了 Durable Object (ROOM_HUB) 的 Cloudflare Workers / Pages 上，转发给对应房间的唯一内存 DO 实例
     if (roomHub && typeof roomHub.idFromName === 'function') {
         const doId = roomHub.idFromName(roomId);
         const stub = roomHub.get(doId);
@@ -114,6 +111,7 @@ export async function handleApiRequest(request, context, url, ctx) {
         const headers = new Headers(request.headers);
         headers.set('X-Internal-Room-Id', encodeURIComponent(roomId));
         headers.set('X-Internal-Action', action || '');
+        headers.set('X-Internal-Master-Key', encryptionKeyHex);
 
         if (action === 'ws') {
             return await stub.fetch(new Request(request.url, { method: request.method, headers }));
@@ -133,10 +131,9 @@ export async function handleApiRequest(request, context, url, ctx) {
         return await stub.fetch(new Request(request, { headers }));
     }
 
-    // 单实例 / Node.js 模式：直接操作进程内纯内存房间引擎
+    // 单实例 / Node.js / 无 DO 零配置 Pages 模式：直接操作进程内纯内存房间引擎
     const engine = getOrCreateLocalRoom(roomId);
 
-    // Cloudflare 单实例（无 DO 时）若收到 WebSocket 升级且环境存在 WebSocketPair，也可直接升级
     if (
         action === 'ws' &&
         request.headers.get('Upgrade')?.toLowerCase() === 'websocket' &&
@@ -146,11 +143,11 @@ export async function handleApiRequest(request, context, url, ctx) {
         const token = url.searchParams.get('token') || '';
         const username = url.searchParams.get('user') || '';
 
-        const session = verifySessionToken(token, roomId, username, encryptionKey);
+        const session = await verifySessionToken(token, roomId, username, encryptionKey);
         if (!session) {
             return new Response('Unauthorized session', { status: 401 });
         }
-        const access = engine.verifyOrBindAccess(roomAuth || null, encryptionKey, true);
+        const access = await engine.verifyOrBindAccess(roomAuth || null, encryptionKey, true);
         if (!access.ok) {
             return new Response(access.error, { status: access.status });
         }

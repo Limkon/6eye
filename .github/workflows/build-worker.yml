@@ -1,10 +1,20 @@
-name: Build Worker Manually
+name: Build & Auto Deploy Cloudflare
 
 on:
   workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: '构建或自动部署目标 (build-only 仅构建下载包 / workers 自动创建D1并部署Workers / pages 自动创建D1并部署Pages)'
+        required: false
+        default: 'build-only'
+        type: choice
+        options:
+          - build-only
+          - workers
+          - pages
 
 jobs:
-  build:
+  build-and-deploy:
     runs-on: ubuntu-latest
 
     steps:
@@ -14,17 +24,31 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Install dependencies
         run: npm install
 
-      - name: Build worker
+      - name: Build zero-config worker bundle
         run: npm run build
 
-      - name: Upload worker artifact
+      - name: Upload Pages / Worker bundle artifact (dist/)
         uses: actions/upload-artifact@v4
         with:
-          name: worker-script
-          path: dist/_worker.js
-          retention-days: 5
+          name: 6eye-pages-dist
+          path: dist/
+          retention-days: 7
+
+      - name: Auto Create/Bind D1 & Deploy to Cloudflare Workers
+        if: ${{ inputs.deploy_target == 'workers' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npm run deploy
+
+      - name: Auto Create/Bind D1 & Deploy to Cloudflare Pages
+        if: ${{ inputs.deploy_target == 'pages' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npm run deploy:pages

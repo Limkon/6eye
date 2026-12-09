@@ -1,6 +1,6 @@
 {
   "name": "6eye-worker-refactored",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "type": "module",
   "main": "server.js",
   "engines": {
@@ -10,7 +10,8 @@
     "start": "node server.js",
     "build": "node build.js",
     "dev": "node build.js --watch",
-    "deploy": "npm run build && wrangler deploy"
+    "deploy": "node scripts/cf-deploy.js",
+    "deploy:pages": "node scripts/cf-deploy.js --pages"
   },
   "devDependencies": {
     "esbuild": "^0.24.0",

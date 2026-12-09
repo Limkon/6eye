@@ -1,45 +1,122 @@
-import crypto from 'node:crypto';
-import { Buffer } from 'node:buffer';
 import { CONSTANTS } from '../constants.js';
 
-function deriveHmacKey(masterKey, purpose) {
-    return crypto.createHmac('sha256', masterKey).update(`6eye:${purpose}`, 'utf8').digest();
+/**
+ * 纯 Web 标准（Web Crypto API + Uint8Array + TextEncoder）加密与令牌工具库。
+ * 零 `node:crypto` / `node:buffer` 依赖，在 Cloudflare Pages / Workers 默认环境下
+ * 无需配置 `nodejs_compat` 兼容性标志即可直接运行，同时 100% 兼容 Node.js 18+。
+ */
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+export function bytesToHex(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) {
+        out += bytes[i].toString(16).padStart(2, '0');
+    }
+    return out;
 }
 
-export function hashAuthToken(authToken, masterKey) {
-    if (typeof authToken !== 'string' || !authToken) return null;
-    const hmacKey = deriveHmacKey(masterKey, 'room-auth');
-    return crypto.createHmac('sha256', hmacKey).update(authToken, 'utf8').digest('hex');
+export function hexToBytes(hex) {
+    if (typeof hex !== 'string' || hex.length % 2 !== 0) return null;
+    const len = hex.length / 2;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+        const byte = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+        if (Number.isNaN(byte)) return null;
+        out[i] = byte;
+    }
+    return out;
+}
+
+export function randomHex(byteLength = 32) {
+    const buf = new Uint8Array(byteLength);
+    globalThis.crypto.getRandomValues(buf);
+    return bytesToHex(buf);
+}
+
+function bytesToBase64Url(bytes) {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(b64url) {
+    if (typeof b64url !== 'string' || !b64url) return null;
+    try {
+        let b64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
+        while (b64.length % 4 !== 0) b64 += '=';
+        const binary = atob(b64);
+        const out = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+            out[i] = binary.charCodeAt(i);
+        }
+        return out;
+    } catch (_) {
+        return null;
+    }
+}
+
+export function timingSafeEqualBytes(a, b) {
+    if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) {
+        return false;
+    }
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) {
+        diff |= a[i] ^ b[i];
+    }
+    return diff === 0;
 }
 
 export function timingSafeEqualHex(hexA, hexB) {
     if (typeof hexA !== 'string' || typeof hexB !== 'string' || hexA.length !== hexB.length || hexA.length % 2 !== 0) {
         return false;
     }
-    try {
-        const bufA = Buffer.from(hexA, 'hex');
-        const bufB = Buffer.from(hexB, 'hex');
-        if (bufA.length !== bufB.length) return false;
-        return crypto.timingSafeEqual(bufA, bufB);
-    } catch (_) {
-        return false;
-    }
+    const bufA = hexToBytes(hexA);
+    const bufB = hexToBytes(hexB);
+    if (!bufA || !bufB) return false;
+    return timingSafeEqualBytes(bufA, bufB);
+}
+
+async function hmacSha256Bytes(keyBytes, messageBytes) {
+    const cryptoKey = await globalThis.crypto.subtle.importKey(
+        'raw',
+        keyBytes,
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+    );
+    const sig = await globalThis.crypto.subtle.sign('HMAC', cryptoKey, messageBytes);
+    return new Uint8Array(sig);
+}
+
+async function derivePurposeKeyBytes(masterKeyBytes, purpose) {
+    return await hmacSha256Bytes(masterKeyBytes, textEncoder.encode(`6eye:${purpose}`));
+}
+
+export async function hashAuthToken(authToken, masterKeyBytes) {
+    if (typeof authToken !== 'string' || !authToken || !(masterKeyBytes instanceof Uint8Array)) return null;
+    const purposeKey = await derivePurposeKeyBytes(masterKeyBytes, 'room-auth');
+    const digest = await hmacSha256Bytes(purposeKey, textEncoder.encode(authToken));
+    return bytesToHex(digest);
 }
 
 /**
- * 常量时间校验任意长度邀请码（对两边做 HMAC-SHA256 后定长比对，防止长度与计时侧信道泄露）
+ * 常量时间校验任意长度邀请码（对两边做 HMAC-SHA256 后定长比对）
  */
-export function verifyInviteCode(inputCode, allowedCodes, masterKey) {
+export async function verifyInviteCode(inputCode, allowedCodes, masterKeyBytes) {
     if (typeof inputCode !== 'string' || !inputCode.trim() || !Array.isArray(allowedCodes) || allowedCodes.length === 0) {
         return false;
     }
-    const hmacKey = deriveHmacKey(masterKey, 'invite-code');
-    const inputDigest = crypto.createHmac('sha256', hmacKey).update(inputCode.trim(), 'utf8').digest();
+    const purposeKey = await derivePurposeKeyBytes(masterKeyBytes, 'invite-code');
+    const inputDigest = await hmacSha256Bytes(purposeKey, textEncoder.encode(inputCode.trim()));
 
     let matched = false;
     for (const valid of allowedCodes) {
-        const validDigest = crypto.createHmac('sha256', hmacKey).update(valid, 'utf8').digest();
-        if (crypto.timingSafeEqual(inputDigest, validDigest)) {
+        const validDigest = await hmacSha256Bytes(purposeKey, textEncoder.encode(valid));
+        if (timingSafeEqualBytes(inputDigest, validDigest)) {
             matched = true;
         }
     }
@@ -47,49 +124,76 @@ export function verifyInviteCode(inputCode, allowedCodes, masterKey) {
 }
 
 /**
- * 密码安全哈希（PBKDF2-HMAC-SHA256，兼容 Cloudflare Workers 与所有 Node.js 版本）
+ * 密码安全哈希（Web Crypto PBKDF2-HMAC-SHA256）
  */
-export function hashPassword(password, saltHex = null) {
-    const salt = saltHex ? Buffer.from(saltHex, 'hex') : crypto.randomBytes(16);
-    const derived = crypto.pbkdf2Sync(password, salt, CONSTANTS.PBKDF2_ITERATIONS, 32, 'sha256');
+export async function hashPassword(password, saltHex = null) {
+    const salt = saltHex ? hexToBytes(saltHex) : (() => {
+        const s = new Uint8Array(16);
+        globalThis.crypto.getRandomValues(s);
+        return s;
+    })();
+
+    const baseKey = await globalThis.crypto.subtle.importKey(
+        'raw',
+        textEncoder.encode(password),
+        'PBKDF2',
+        false,
+        ['deriveBits']
+    );
+
+    const bits = await globalThis.crypto.subtle.deriveBits(
+        {
+            name: 'PBKDF2',
+            salt,
+            iterations: CONSTANTS.PBKDF2_ITERATIONS,
+            hash: 'SHA-256'
+        },
+        baseKey,
+        256
+    );
+
     return {
-        saltHex: salt.toString('hex'),
-        hashHex: derived.toString('hex')
+        saltHex: bytesToHex(salt),
+        hashHex: bytesToHex(new Uint8Array(bits))
     };
 }
 
-export function verifyPassword(password, saltHex, expectedHashHex) {
+export async function verifyPassword(password, saltHex, expectedHashHex) {
     if (typeof password !== 'string' || !saltHex || !expectedHashHex) return false;
     try {
-        const { hashHex } = hashPassword(password, saltHex);
+        const { hashHex } = await hashPassword(password, saltHex);
         return timingSafeEqualHex(hashHex, expectedHashHex);
     } catch (_) {
         return false;
     }
 }
 
-function signTokenPayload(payloadObj, purpose, masterKey) {
-    const payloadStr = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
-    const sigKey = deriveHmacKey(masterKey, purpose);
-    const sig = crypto.createHmac('sha256', sigKey).update(payloadStr, 'utf8').digest('base64url');
-    return `${payloadStr}.${sig}`;
+async function signTokenPayload(payloadObj, purpose, masterKeyBytes) {
+    const payloadBytes = textEncoder.encode(JSON.stringify(payloadObj));
+    const payloadStr = bytesToBase64Url(payloadBytes);
+    const sigKey = await derivePurposeKeyBytes(masterKeyBytes, purpose);
+    const sigBytes = await hmacSha256Bytes(sigKey, textEncoder.encode(payloadStr));
+    const sigStr = bytesToBase64Url(sigBytes);
+    return `${payloadStr}.${sigStr}`;
 }
 
-function verifyTokenPayload(token, purpose, masterKey) {
-    if (typeof token !== 'string' || !token.includes('.')) return null;
+async function verifyTokenPayload(token, purpose, masterKeyBytes) {
+    if (typeof token !== 'string' || !token.includes('.') || !(masterKeyBytes instanceof Uint8Array)) return null;
     const parts = token.split('.');
     if (parts.length !== 2) return null;
-    const [payloadStr, sig] = parts;
-    if (!payloadStr || !sig) return null;
+    const [payloadStr, sigStr] = parts;
+    if (!payloadStr || !sigStr) return null;
 
     try {
-        const sigKey = deriveHmacKey(masterKey, purpose);
-        const expectedSig = crypto.createHmac('sha256', sigKey).update(payloadStr, 'utf8').digest();
-        const actualSig = Buffer.from(sig, 'base64url');
-        if (expectedSig.length !== actualSig.length || !crypto.timingSafeEqual(expectedSig, actualSig)) {
+        const sigKey = await derivePurposeKeyBytes(masterKeyBytes, purpose);
+        const expectedSig = await hmacSha256Bytes(sigKey, textEncoder.encode(payloadStr));
+        const actualSig = base64UrlToBytes(sigStr);
+        if (!actualSig || !timingSafeEqualBytes(expectedSig, actualSig)) {
             return null;
         }
-        const payload = JSON.parse(Buffer.from(payloadStr, 'base64url').toString('utf8'));
+        const payloadBytes = base64UrlToBytes(payloadStr);
+        if (!payloadBytes) return null;
+        const payload = JSON.parse(textDecoder.decode(payloadBytes));
         if (!payload || typeof payload !== 'object') return null;
         if (typeof payload.exp !== 'number' || Date.now() > payload.exp) return null;
         return payload;
@@ -101,21 +205,21 @@ function verifyTokenPayload(token, purpose, masterKey) {
 /**
  * 正式注册账号登录令牌（30 天有效）
  */
-export function createAccountToken(username, masterKey) {
-    return signTokenPayload(
+export async function createAccountToken(username, masterKeyBytes) {
+    return await signTokenPayload(
         {
             u: username,
             v: true,
             exp: Date.now() + CONSTANTS.ACCOUNT_TOKEN_TTL_MS,
-            n: crypto.randomBytes(8).toString('hex')
+            n: randomHex(8)
         },
         'account-auth',
-        masterKey
+        masterKeyBytes
     );
 }
 
-export function verifyAccountToken(token, masterKey) {
-    const payload = verifyTokenPayload(token, 'account-auth', masterKey);
+export async function verifyAccountToken(token, masterKeyBytes) {
+    const payload = await verifyTokenPayload(token, 'account-auth', masterKeyBytes);
     if (!payload || typeof payload.u !== 'string' || payload.v !== true) return null;
     return { username: payload.u, verified: true };
 }
@@ -123,22 +227,22 @@ export function verifyAccountToken(token, masterKey) {
 /**
  * 房间级会话令牌（同时记录是否为已认证注册账号 v: boolean）
  */
-export function createSessionToken(roomId, username, verified, masterKey) {
-    return signTokenPayload(
+export async function createSessionToken(roomId, username, verified, masterKeyBytes) {
+    return await signTokenPayload(
         {
             r: roomId,
             u: username,
             v: Boolean(verified),
             exp: Date.now() + CONSTANTS.SESSION_TTL_MS,
-            n: crypto.randomBytes(8).toString('hex')
+            n: randomHex(8)
         },
         'user-session',
-        masterKey
+        masterKeyBytes
     );
 }
 
-export function verifySessionToken(token, expectedRoomId, expectedUsername, masterKey) {
-    const payload = verifyTokenPayload(token, 'user-session', masterKey);
+export async function verifySessionToken(token, expectedRoomId, expectedUsername, masterKeyBytes) {
+    const payload = await verifyTokenPayload(token, 'user-session', masterKeyBytes);
     if (!payload) return null;
     if (payload.r !== expectedRoomId || payload.u !== expectedUsername) return null;
     return {

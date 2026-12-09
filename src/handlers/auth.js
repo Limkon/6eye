@@ -114,7 +114,7 @@ export async function handleAuthRequest(request, context, url) {
         if (!inviteInput) {
             return jsonResponse({ error: '请输入注册邀请码' }, 400);
         }
-        if (!verifyInviteCode(inviteInput, inviteCodes, encryptionKey)) {
+        if (!(await verifyInviteCode(inviteInput, inviteCodes, encryptionKey))) {
             return jsonResponse({ error: '邀请码无效或错误' }, 403);
         }
 
@@ -140,7 +140,7 @@ export async function handleAuthRequest(request, context, url) {
             return jsonResponse({ error: '该用户名已被注册，请直接登录或更换用户名' }, 409);
         }
 
-        const { saltHex, hashHex } = hashPassword(password);
+        const { saltHex, hashHex } = await hashPassword(password);
         const now = Date.now();
 
         if (db) {
@@ -170,7 +170,7 @@ export async function handleAuthRequest(request, context, url) {
             });
         }
 
-        const accountToken = createAccountToken(username, encryptionKey);
+        const accountToken = await createAccountToken(username, encryptionKey);
         return jsonResponse({
             success: true,
             username,
@@ -191,7 +191,7 @@ export async function handleAuthRequest(request, context, url) {
         }
 
         const account = await getRegisteredAccount(db, usernameInput);
-        if (!account || !verifyPassword(passwordInput, account.salt, account.password_hash)) {
+        if (!account || !(await verifyPassword(passwordInput, account.salt, account.password_hash))) {
             return jsonResponse({ error: '用户名或密码错误' }, 401);
         }
 
@@ -205,7 +205,7 @@ export async function handleAuthRequest(request, context, url) {
             account.last_login = now;
         }
 
-        const accountToken = createAccountToken(account.username, encryptionKey);
+        const accountToken = await createAccountToken(account.username, encryptionKey);
         return jsonResponse({
             success: true,
             username: account.username,
@@ -220,7 +220,7 @@ export async function handleAuthRequest(request, context, url) {
         if (!token) {
             return jsonResponse({ authenticated: false, registrationEnabled });
         }
-        const verified = verifyAccountToken(token, encryptionKey);
+        const verified = await verifyAccountToken(token, encryptionKey);
         if (!verified) {
             return jsonResponse({ authenticated: false, registrationEnabled }, 401);
         }
